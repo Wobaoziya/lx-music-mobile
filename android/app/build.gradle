@@ -101,6 +101,9 @@ def npmPackageJson = getNpmPackageJson()
 def verCode = npmPackageJson["versionCode"]
 def verName = npmPackageJson["version"]
 def applicationName = npmPackageJson["name"]
+// 允许通过 -PappId=xxx 换包名构建（默认仍是原版包名）
+def appId = project.findProperty("appId") ?: "cn.toside.music.mobile"
+def appIdSuffix = appId == "cn.toside.music.mobile" ? "" : "-" + appId.replaceAll(/[^a-zA-Z0-9]/, "_")
 
 android {
     ndkVersion rootProject.ext.ndkVersion
@@ -110,7 +113,7 @@ android {
 
     namespace "cn.toside.music.mobile"
     defaultConfig {
-        applicationId "cn.toside.music.mobile"
+        applicationId appId
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode verCode
@@ -123,6 +126,12 @@ android {
             enable enableSeparateBuildPerCPUArchitecture
             universalApk true  // If true, also generate a universal APK
             include (*reactNativeArchitectures())
+        }
+    }
+    packagingOptions {
+        resources {
+            // react-native-tcp-socket 带的 BouncyCastle 里几张后量子签名查找表（1.18MB），普通 TCP 用不到
+            excludes += ["org/bouncycastle/**"]
         }
     }
     signingConfigs {
@@ -175,12 +184,12 @@ android {
             def abi = output.getFilter(OutputFile.ABI)
             if (abi == null) {  // null for the universal-debug, universal-release variants
                 output.outputFileName =
-                        "${applicationName}-v${defaultConfig.versionName}-universal.apk"
+                        "${applicationName}-v${defaultConfig.versionName}-universal${appIdSuffix}.apk"
             } else {
                 output.versionCodeOverride =
                         defaultConfig.versionCode * 1000 + versionCodes.get(abi)
                 output.outputFileName =
-                        "${applicationName}-v${defaultConfig.versionName}-${abi}.apk"
+                        "${applicationName}-v${defaultConfig.versionName}-${abi}${appIdSuffix}.apk"
             }
 
         }
