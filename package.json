@@ -10,6 +10,7 @@
     "sc": "react-native start --reset-cache",
     "lint": "eslint . --ext .js,.jsx,.ts,.tsx",
     "lint:fix": "eslint . --ext .js,.jsx,.ts,.tsx --fix",
+    "postinstall": "node scripts/patch-tcp-socket.js",
     "rd": "react-devtools",
     "menu": "adb shell input keyevent 82",
     "bundle-android": "react-native bundle --platform android --dev true --entry-file index.js --bundle-output android/app/src/main/assets/index.android.bundle --assets-dest android/app/src/main/res",
@@ -64,6 +65,7 @@
     "react-native-pager-view": "6.7.1",
     "react-native-quick-base64": "^2.2.2",
     "react-native-quick-md5": "^3.0.9",
+    "react-native-tcp-socket": "^6.4.3",
     "react-native-track-player": "github:lyswhut/react-native-track-player#755501dfcc82ca0b3ffc90f9a8a9fc3f4240a8c9",
     "react-native-vector-icons": "10.2.0"
   },
@@ -102,6 +104,9 @@
     },
     "react-native-navigation": {
       "lodash": "^4.18"
+    },
+    "@craftzdog/react-native-buffer": {
+      "react-native-quick-base64": "2.2.2"
     }
   }
 }
