@@ -65,6 +65,24 @@ const collectLocalData = async(): Promise<LanSyncData> => {
   }
 }
 
+// ---------- 本地音乐过滤 ----------
+
+const isLocalMusic = (music: LX.Music.MusicInfo): boolean => music?.source == 'local'
+
+/** 去掉歌单里的本地音乐条目：本地文件只在各自的手机上有效，不能同步给另一台手机 */
+const stripLocalMusic = (list: LX.Sync.List.ListData): LX.Sync.List.ListData => {
+  return {
+    defaultList: list.defaultList.filter(m => !isLocalMusic(m)),
+    loveList: list.loveList.filter(m => !isLocalMusic(m)),
+    userList: list.userList.map(l => ({ ...l, list: l.list.filter(m => !isLocalMusic(m)) })),
+  }
+}
+
+/** 发出去和收回来的同步数据都先剔掉本地音乐条目（也防旧版本设备把本地音乐带过来） */
+const sanitizeSyncData = (data: LanSyncData): LanSyncData => {
+  return { list: stripLocalMusic(data.list), userApis: data.userApis }
+}
+
 const mergeMusics = (a: LX.Music.MusicInfo[], b: LX.Music.MusicInfo[]): LX.Music.MusicInfo[] => {
   return deduplicationList([...a, ...b])
 }
@@ -214,14 +232,16 @@ export const startLanSyncServer = (onEvent: (event: LanSyncServerEvent, payload?
           const mode: LanSyncMode = msg.mode == 'overwrite' ? 'overwrite' : 'merge'
           let resultData: LanSyncData
           if (mode == 'overwrite') {
-            // 以发起方数据为准，完全覆盖本机
-            resultData = msg.data
+            // 以发起方数据为准，完全覆盖本机（本地音乐条目不同步，先剔掉）
+            resultData = sanitizeSyncData(msg.data)
           } else {
+            // 本机数据保留自己的本地音乐条目，只合并对方发来的在线歌曲/音源
             const local = await collectLocalData()
-            resultData = mergeData(local, msg.data)
+            resultData = mergeData(local, sanitizeSyncData(msg.data))
           }
           await applyData(resultData)
-          writeMsg(socket, { t: 'result', ok: true, v: PROTOCOL_VERSION, data: resultData })
+          // 回传时剔掉本机的本地音乐条目，避免对方把本机的本地音乐收走
+          writeMsg(socket, { t: 'result', ok: true, v: PROTOCOL_VERSION, data: sanitizeSyncData(resultData) })
           onEvent('done', JSON.stringify(countStats(resultData)))
         } catch (e: any) {
           const errMsg = 'server: ' + (e?.message ?? String(e))
@@ -253,6 +273,7 @@ export const startLanSyncServer = (onEvent: (event: LanSyncServerEvent, payload?
 export const syncFromLanHost = (host: string, mode: LanSyncMode = 'merge'): Promise<LanSyncStats> => new Promise((resolve, reject) => {
   let finished = false
   let socket: any = null
+  let localData: LanSyncData | null = null
   const fail = (msg: string) => {
     if (finished) return
     finished = true
@@ -265,7 +286,9 @@ export const syncFromLanHost = (host: string, mode: LanSyncMode = 'merge'): Prom
   socket.on('connect', () => {
     void collectLocalData().then(local => {
       if (finished) return
-      writeMsg(socket, { t: 'sync', v: PROTOCOL_VERSION, mode, data: local })
+      localData = local
+      // 发出去的数据先剔掉本机的本地音乐条目
+      writeMsg(socket, { t: 'sync', v: PROTOCOL_VERSION, mode, data: sanitizeSyncData(local) })
     }).catch((e: any) => fail('local: ' + (e?.message ?? String(e))))
   })
   const receive = createReceiver((msg: any) => {
@@ -275,13 +298,23 @@ export const syncFromLanHost = (host: string, mode: LanSyncMode = 'merge'): Prom
       fail(msg.error ?? 'failed')
       return
     }
-    // 覆盖模式下对方返回的就是本机数据，无需再次应用
-    const applyPromise = mode == 'overwrite' ? Promise.resolve() : applyData(msg.data)
+    let applyPromise: Promise<void>
+    let finalData: LanSyncData
+    if (mode == 'overwrite') {
+      // 覆盖模式下对方返回的就是本机数据，无需再次应用
+      finalData = msg.data
+      applyPromise = Promise.resolve()
+    } else {
+      // 合并结果不含对方的本地音乐；再跟本机数据合并，保留本机自己的本地音乐条目
+      const remote = sanitizeSyncData(msg.data)
+      finalData = localData ? mergeData(localData, remote) : remote
+      applyPromise = applyData(finalData)
+    }
     void applyPromise.then(() => {
       if (finished) return
       finished = true
       clearTimeout(timer)
-      const stats = countStats(msg.data)
+      const stats = countStats(finalData)
       try { socket.destroy() } catch (e) {}
       resolve(stats)
     }).catch((e: any) => fail(e?.message ?? 'apply failed'))
