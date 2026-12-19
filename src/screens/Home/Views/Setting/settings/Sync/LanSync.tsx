@@ -11,12 +11,19 @@ import { confirmDialog, createStyle, toast } from '@/utils/tools'
 import { getWIFIIPV4Address } from '@/utils/nativeModules/utils'
 import {
   discoverLanDevices,
-  startLanSyncServer,
-  stopLanSyncServer,
+  ensureLanSyncServer,
+  isLanSyncServerRunning,
+  setLanSyncServerListener,
   syncFromLanHost,
   type LanSyncDevice,
   type LanSyncStats,
 } from '@/plugins/lanSync'
+import {
+  getLanSyncAutoEnabled,
+  getLanSyncOverwrite,
+  setLanSyncAutoEnabled,
+  setLanSyncOverwrite,
+} from '@/plugins/lanSync/autoSync'
 
 const ipRxp = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/
 
@@ -29,6 +36,7 @@ export default memo(() => {
   const [scanning, setScanning] = useState(false)
   const [devices, setDevices] = useState<LanSyncDevice[]>([])
   const [overwriteMode, setOverwriteMode] = useState(false)
+  const [autoSync, setAutoSync] = useState(false)
   const [syncing, setSyncing] = useState(false)
   const isUnmountedRef = useRef(false)
   const tRef = useRef(t)
@@ -38,9 +46,20 @@ export default memo(() => {
     toast(tRef.current('setting_lan_sync_success', { lists: stats.lists, musics: stats.musics, apis: stats.apis }), 'long')
   }, [])
 
-  // 打开本页面就自动开启本机接收服务，这样另一台手机搜索时能直接找到本机
-  const startServer = useCallback(() => {
-    return startLanSyncServer((event, payload) => {
+  // 打开 App 时接收服务已自动启动；本页只负责挂监听更新界面，并确保服务确实在运行
+  useEffect(() => {
+    isUnmountedRef.current = false
+    setServerOn(isLanSyncServerRunning())
+    void ensureLanSyncServer().then(() => {
+      if (isUnmountedRef.current) return
+      setServerOn(true)
+      setHostStatus(tRef.current('setting_lan_sync_ready'))
+    }).catch((err: Error) => {
+      if (isUnmountedRef.current) return
+      setServerOn(false)
+      toast(tRef.current('setting_lan_sync_server_error', { message: err?.message ?? String(err) }), 'long')
+    })
+    setLanSyncServerListener((event, payload) => {
       if (isUnmountedRef.current) return
       switch (event) {
         case 'receiving':
@@ -57,32 +76,33 @@ export default memo(() => {
           toast(tRef.current('setting_lan_sync_host_error', { message: payload ?? '' }), 'long')
           break
       }
-    }).then(() => {
-      if (isUnmountedRef.current) {
-        stopLanSyncServer()
-        return
-      }
-      setServerOn(true)
-      setHostStatus(tRef.current('setting_lan_sync_ready'))
-    }).catch((err: Error) => {
-      if (isUnmountedRef.current) return
-      setServerOn(false)
-      setHostStatus('')
-      toast(tRef.current('setting_lan_sync_server_error', { message: err?.message ?? String(err) }), 'long')
     })
-  }, [showStats])
-
-  useEffect(() => {
-    isUnmountedRef.current = false
-    void startServer()
     void getWIFIIPV4Address().then(ip => {
       if (!isUnmountedRef.current) setMyIp(ip ?? '')
     }).catch(() => {})
+    // 读取上次保存的勾选状态（重启 App 也不会丢）
+    void getLanSyncOverwrite().then(v => {
+      if (!isUnmountedRef.current) setOverwriteMode(v)
+    }).catch(() => {})
+    void getLanSyncAutoEnabled().then(v => {
+      if (!isUnmountedRef.current) setAutoSync(v)
+    }).catch(() => {})
     return () => {
       isUnmountedRef.current = true
-      stopLanSyncServer()
+      setLanSyncServerListener(null)
     }
-  }, [startServer])
+  }, [showStats])
+
+  // 勾选状态变化时立即保存
+  const handleOverwriteChange = useCallback((value: boolean) => {
+    setOverwriteMode(value)
+    void setLanSyncOverwrite(value).catch(() => {})
+  }, [])
+
+  const handleAutoSyncChange = useCallback((value: boolean) => {
+    setAutoSync(value)
+    void setLanSyncAutoEnabled(value).catch(() => {})
+  }, [])
 
   const handleScan = useCallback(async() => {
     if (scanning || syncing) return
@@ -100,7 +120,13 @@ export default memo(() => {
       toast(tRef.current('setting_lan_sync_no_wifi'), 'long')
       return
     }
-    if (!serverOn) void startServer()
+    if (!serverOn) {
+      try {
+        await ensureLanSyncServer()
+        if (isUnmountedRef.current) return
+        setServerOn(true)
+      } catch (e) {}
+    }
     setScanning(true)
     setDevices([])
     try {
@@ -114,7 +140,7 @@ export default memo(() => {
     } finally {
       if (!isUnmountedRef.current) setScanning(false)
     }
-  }, [scanning, syncing, myIp, serverOn, startServer])
+  }, [scanning, syncing, myIp, serverOn])
 
   const startSync = useCallback((host: string) => {
     setSyncing(true)
@@ -133,6 +159,9 @@ export default memo(() => {
           break
         case 'timeout':
           message = tRef.current('setting_lan_sync_err_timeout')
+          break
+        case 'busy':
+          message = tRef.current('setting_lan_sync_err_busy')
           break
         default:
           message = err.message
@@ -190,9 +219,15 @@ export default memo(() => {
       <CheckBoxItem
         check={overwriteMode}
         label={t('setting_lan_sync_overwrite')}
-        onChange={setOverwriteMode}
+        onChange={handleOverwriteChange}
         helpTitle={t('setting_lan_sync_overwrite')}
         helpDesc={t('setting_lan_sync_overwrite_help')} />
+      <CheckBoxItem
+        check={autoSync}
+        label={t('setting_lan_sync_auto')}
+        onChange={handleAutoSyncChange}
+        helpTitle={t('setting_lan_sync_auto')}
+        helpDesc={t('setting_lan_sync_auto_help')} />
     </Section>
   )
 })

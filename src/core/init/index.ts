@@ -63,6 +63,11 @@ export default async() => {
   void initSync(setting)
   bootLog('Sync inited.')
 
+  // 局域网手机互传：打开 App 就启动接收服务，并按需自动同步
+  const { initLanSync } = await import('@/plugins/lanSync/autoSync')
+  initLanSync()
+  bootLog('Lan sync inited.')
+
   // syncSetting()
 
   isInited ||= true

@@ -40,6 +40,10 @@ export enum NAV_SHEAR_NATIVE_IDS {
 export const storageDataPrefix = {
   setting: '@setting_v1',
   userList: '@user_list',
+
+  lanSyncOverwrite: '@lan_sync_overwrite',
+  lanSyncAutoSync: '@lan_sync_auto_sync',
+  lanSyncLastAutoDate: '@lan_sync_last_auto_date',
   viewPrevState: '@view_prev_state',
 
   list: '@list__',

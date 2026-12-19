@@ -69,10 +69,11 @@ const collectLocalData = async(): Promise<LanSyncData> => {
 
 const isLocalMusic = (music: LX.Music.MusicInfo): boolean => music?.source == 'local'
 
-/** 去掉歌单里的本地音乐条目：本地文件只在各自的手机上有效，不能同步给另一台手机 */
+/** 去掉歌单里的本地音乐条目：本地文件只在各自的手机上有效，不能同步给另一台手机；
+ * 试听列表（defaultList）按固定规则永远不参与同步，直接置空 */
 const stripLocalMusic = (list: LX.Sync.List.ListData): LX.Sync.List.ListData => {
   return {
-    defaultList: list.defaultList.filter(m => !isLocalMusic(m)),
+    defaultList: [],
     loveList: list.loveList.filter(m => !isLocalMusic(m)),
     userList: list.userList.map(l => ({ ...l, list: l.list.filter(m => !isLocalMusic(m)) })),
   }
@@ -81,6 +82,29 @@ const stripLocalMusic = (list: LX.Sync.List.ListData): LX.Sync.List.ListData => 
 /** 发出去和收回来的同步数据都先剔掉本地音乐条目（也防旧版本设备把本地音乐带过来） */
 const sanitizeSyncData = (data: LanSyncData): LanSyncData => {
   return { list: stripLocalMusic(data.list), userApis: data.userApis }
+}
+
+/** 覆盖模式下，把本机（接收方）原有的本地音乐条目接回对方发来的数据里：
+ * 我的收藏里的本地音乐放回我的收藏；自建歌单按 ID / 收藏来源 / 名称匹配放回，
+ * 对方没有但含本地音乐的歌单保留下来（只带本地音乐条目） */
+const reinsertLocalMusics = (data: LanSyncData, local: LX.Sync.List.ListData): LanSyncData => {
+  const list = data.list
+  list.loveList.push(...local.loveList.filter(isLocalMusic))
+  for (const localList of local.userList) {
+    const localMusics = localList.list.filter(isLocalMusic)
+    if (!localMusics.length) continue
+    let target = list.userList.find(l => l.id == localList.id)
+    if (!target && localList.source && localList.sourceListId) {
+      target = list.userList.find(l => l.source == localList.source && l.sourceListId == localList.sourceListId)
+    }
+    if (!target) target = list.userList.find(l => l.name == localList.name)
+    if (target) {
+      target.list.push(...localMusics)
+    } else {
+      list.userList.push({ ...localList, list: localMusics })
+    }
+  }
+  return data
 }
 
 const mergeMusics = (a: LX.Music.MusicInfo[], b: LX.Music.MusicInfo[]): LX.Music.MusicInfo[] => {
@@ -127,6 +151,8 @@ export const mergeData = (local: LanSyncData, remote: LanSyncData): LanSyncData 
 }
 
 const applyData = async(data: LanSyncData) => {
+  // 试听列表永远不参与同步：无论合并还是覆盖，都用本机当前的试听列表
+  data.list.defaultList = (await getLocalListData()).defaultList
   await global.list_event.list_data_overwrite(data.list as LX.List.ListActionDataOverwrite, false)
   const infos = data.userApis.map(a => a.info)
   const datas: Array<[string, any]> = [
@@ -207,7 +233,34 @@ export const stopLanSyncServer = () => {
   server = null
 }
 
-export const startLanSyncServer = (onEvent: (event: LanSyncServerEvent, payload?: string) => void): Promise<void> => new Promise((resolve, reject) => {
+export const isLanSyncServerRunning = (): boolean => server != null
+
+/** 同一时间只处理一次同步，避免两台手机同时互相同步撞车 */
+let syncBusy = false
+
+export const isLanSyncBusy = (): boolean => syncBusy
+
+type ServerListener = (event: LanSyncServerEvent, payload?: string) => void
+let uiListener: ServerListener | null = null
+
+/** 设置页打开时挂监听来更新界面；关闭页面时传 null 清除（服务保持运行） */
+export const setLanSyncServerListener = (listener: ServerListener | null) => {
+  uiListener = listener
+}
+
+const dispatchEvent: ServerListener = (event, payload) => {
+  try {
+    uiListener?.(event, payload)
+  } catch (e) {}
+}
+
+/** 打开 App 就启动接收服务（只启动一次）；已运行则直接返回 */
+export const ensureLanSyncServer = (): Promise<void> => {
+  if (server) return Promise.resolve()
+  return startLanSyncServer()
+}
+
+export const startLanSyncServer = (): Promise<void> => new Promise((resolve, reject) => {
   stopLanSyncServer()
   let listenResolved = false
   const s = TcpSocket.createServer((socket: any) => {
@@ -225,30 +278,41 @@ export const startLanSyncServer = (onEvent: (event: LanSyncServerEvent, payload?
       }
       if (handled) return
       handled = true
+      if (syncBusy) {
+        // 本机正在同步中，告诉对方稍后再试
+        try {
+          writeMsg(socket, { t: 'result', ok: false, error: 'busy' })
+        } catch (e) {}
+        return
+      }
+      syncBusy = true
       void (async() => {
         try {
           if (msg?.t != 'sync' || msg.v != PROTOCOL_VERSION) throw new Error('protocol')
-          onEvent('receiving')
+          dispatchEvent('receiving')
           const mode: LanSyncMode = msg.mode == 'overwrite' ? 'overwrite' : 'merge'
+          // 覆盖/合并都要先拿到本机数据，用于保留本机的本地音乐条目
+          const local = await collectLocalData()
           let resultData: LanSyncData
           if (mode == 'overwrite') {
-            // 以发起方数据为准，完全覆盖本机（本地音乐条目不同步，先剔掉）
-            resultData = sanitizeSyncData(msg.data)
+            // 以发起方数据为准覆盖本机，但本机的本地音乐条目保留并接回去
+            resultData = reinsertLocalMusics(sanitizeSyncData(msg.data), local.list)
           } else {
             // 本机数据保留自己的本地音乐条目，只合并对方发来的在线歌曲/音源
-            const local = await collectLocalData()
             resultData = mergeData(local, sanitizeSyncData(msg.data))
           }
           await applyData(resultData)
           // 回传时剔掉本机的本地音乐条目，避免对方把本机的本地音乐收走
           writeMsg(socket, { t: 'result', ok: true, v: PROTOCOL_VERSION, data: sanitizeSyncData(resultData) })
-          onEvent('done', JSON.stringify(countStats(resultData)))
+          dispatchEvent('done', JSON.stringify(countStats(resultData)))
         } catch (e: any) {
           const errMsg = 'server: ' + (e?.message ?? String(e))
           try {
             writeMsg(socket, { t: 'result', ok: false, error: errMsg })
           } catch (e2) {}
-          onEvent('error', errMsg)
+          dispatchEvent('error', errMsg)
+        } finally {
+          syncBusy = false
         }
       })()
     })
@@ -271,12 +335,18 @@ export const startLanSyncServer = (onEvent: (event: LanSyncServerEvent, payload?
 // ---------- 客户端（连接另一台手机并同步） ----------
 
 export const syncFromLanHost = (host: string, mode: LanSyncMode = 'merge'): Promise<LanSyncStats> => new Promise((resolve, reject) => {
+  if (syncBusy) {
+    reject(new Error('busy'))
+    return
+  }
+  syncBusy = true
   let finished = false
   let socket: any = null
   let localData: LanSyncData | null = null
   const fail = (msg: string) => {
     if (finished) return
     finished = true
+    syncBusy = false
     clearTimeout(timer)
     try { socket?.destroy() } catch (e) {}
     reject(new Error(msg))
@@ -313,6 +383,7 @@ export const syncFromLanHost = (host: string, mode: LanSyncMode = 'merge'): Prom
     void applyPromise.then(() => {
       if (finished) return
       finished = true
+      syncBusy = false
       clearTimeout(timer)
       const stats = countStats(finalData)
       try { socket.destroy() } catch (e) {}
